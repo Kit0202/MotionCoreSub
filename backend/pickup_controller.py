@@ -48,6 +48,7 @@ class PickupController:
 
     def _reset(self):
         d, m = self.demo.data, self.demo.model
+        m.opt.noslip_iterations = 0
         mujoco.mj_resetData(m, d)
         d.qpos[:] = self._initial_qpos
         d.ctrl[:] = self._initial_ctrl
@@ -96,6 +97,7 @@ class PickupController:
                 return {'success':False, 'message':'Unknown can type.'}
             if not self._can_select():
                 return {'success':False, 'message':'Place the can or reset the scene before changing can type.'}
+            self.demo.model.opt.noslip_iterations = 0
             self.demo.select_target(can_type)
             self._used = False
             self._jpeg = None
@@ -113,6 +115,8 @@ class PickupController:
                 with self._view_lock():
                     self._reset()
             elif action == 'STOP':
+                if self._holding:
+                    self.demo.model.opt.noslip_iterations = 2
                 self._paused = (None if self._mode in {'SCAN','DETECT_GRAB'} else self._mode) or self._paused
                 if self._mode in {'SCAN','DETECT_GRAB'}:
                     self.vision = dict(status='CANCELLED', message='Scan cancelled.', frameId=0)
@@ -122,10 +126,13 @@ class PickupController:
                     self.status = 'STOPPED'
                     self.message = 'Motion paused. The hand keeps its current grip; physics and balance remain active.'
             elif action == 'RESUME':
+                self.demo.model.opt.noslip_iterations = (2 if self._paused=='PLACE' and
+                    self.demo.place_phase in {'ALIGN','LOWER','VERIFY_SUPPORT'} else 0)
                 self._mode, self._paused = self._paused, None
                 self.status = 'GRABBING' if self._mode == 'GRAB' else 'PLACING'
                 self.message = 'Continuing the paused can motion.'
             elif action in {'GRAB','SCAN'}:
+                self.demo.model.opt.noslip_iterations = 0
                 self._clock = 0.
                 self._mode = 'DETECT_GRAB' if action == 'GRAB' else 'SCAN'
                 self.status = 'SCANNING'
@@ -133,10 +140,11 @@ class PickupController:
                 self._jpeg = None
                 self.message = 'Recognising the can before moving.'
             elif action == 'PLACE':
+                self.demo.begin_place()
                 self._clock = 18.
                 self._mode = 'PLACE'
                 self.status = 'PLACING'
-                self.message = 'Releasing over the table with clearance from the other cans.'
+                self.message = 'Lowering the can onto the table before releasing the grip.'
             elif action == 'STAND':
                 self.status = 'READY'
                 self.message = 'Standing with both feet supported.'
@@ -238,24 +246,31 @@ class PickupController:
             if self._mode in {'SCAN','DETECT_GRAB'}:
                 self._scan()
             if self._mode is not None:
-                self.demo.step(task_time=self._clock)
+                if self._mode=='PLACE':
+                    self.demo.place_step()
+                else:
+                    self.demo.step(task_time=self._clock)
                 self._clock = round(self._clock+dt, 9)
                 self.message = self.demo.state.replace('_',' ').title()
                 if self._mode == 'GRAB' and self._clock >= 18.:
                     self._mode = None
                     if self.demo.success:
+                        # Friction-only post-processing suppresses steady creep
+                        # once a real opposing-contact grasp has been verified.
+                        # Keep the motion/standing solver unchanged before this.
+                        self.demo.model.opt.noslip_iterations = 2
                         self.status = 'HOLDING'
                         self.message = 'Can held. Choose Place can to return it to the table.'
                     else:
                         self.status = 'ERROR'
                         self.message = 'Pickup was not verified. Reset the scene before retrying.'
-                elif self._mode == 'PLACE' and self._clock >= 25.:
+                elif self._mode == 'PLACE' and self.demo.placement_done:
                     self._mode = None
                     self.status = 'READY'
                     self._used = False
                     self.message = 'Can placed. Choose any target for the next pickup.'
             else:
-                self.demo.advance_controls()
+                self.demo.hold_pose()
             self._capture()
             if self.demo.failure or self._telemetry['fallen']:
                 self._mode = self._paused = None
@@ -282,7 +297,7 @@ class PickupController:
                         canTypes=[spec.public() for spec in CAN_TYPES.values()],
                         canSelectionAllowed=self._can_select(),
                         progress=(min(1., self._clock/18.) if self._mode == 'GRAB' else
-                                  min(1., max(0., (self._clock-18.)/7.)) if self._mode == 'PLACE' else None))
+                                  self.demo.placement_progress if self._mode == 'PLACE' else None))
 
     def get_telemetry(self):
         with self._lock:

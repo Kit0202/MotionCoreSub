@@ -115,6 +115,8 @@ class CanPickup:
                 aid = m.actuator(side+'_'+joint+'_joint').id
                 self.ctrl[aid] = angle
                 d.qpos[m.jnt_qposadr[m.actuator_trnid[aid,0]]] = angle
+        self.rest_arms={side:np.array([self.ctrl[m.actuator(side+'_'+j+'_joint').id] for j in
+            ('shoulder_pitch','shoulder_roll','shoulder_yaw','elbow','wrist_roll','wrist_pitch','wrist_yaw')]) for side in ('left','right')}
         d.ctrl[:] = self.ctrl
         mujoco.mj_forward(m,d)
         self.standing = StandingController(SimpleNamespace(model=m,data=d))
@@ -140,6 +142,7 @@ class CanPickup:
         self._hold_ticks = 0
         self.close_contacts = deque(maxlen=100)
         self.failure = None
+        self.wrist_target = None
         if multi_cans:
             for kind in CAN_TYPES:
                 self.configure_can(kind)
@@ -211,6 +214,7 @@ class CanPickup:
         """Plan the wrist and fingers from camera estimates, independently of scene selection."""
         self.grasp_spec = CAN_TYPES[can_type]
         center = np.asarray(position, dtype=float)
+        self.pick_position = center.copy()
         side = 'left' if self.multi_cans and center[1] > 0 else 'right'
         changed = side != self.arm_side
         self.arm_side = side
@@ -230,23 +234,54 @@ class CanPickup:
         self.raise_hand = np.array([.10,-.30*sign,1.02])
         self.pre = self.reach+np.array([0,0,.15] if self.multi_cans else [0,-.10*sign,.03])
         self.lift = self.reach+np.array([0,0,.13])
-        self.release_position = self.lift+np.array([.010 if can_type=='tuna' else .025,-.01*sign,0])
+        self.wrist_target = None
+        self.place_phase = None
+        self.approach_poses=[]
+        self.initial_arm=self.data.qpos[self.arm_q].copy()
+        # The left wrist solve near the hip can enter an inverted IK branch.
+        # Lift that empty arm through an elbow-down joint posture first.
+        self.raise_pose=np.array([-.4,-.3,-.9,-.7,-.3,1.1,1.1])*[1,sign,sign,1,sign,1,sign]
         if changed:
             self.initial_hand = self.data.xpos[self.hand].copy()
 
-    def ik(self, target):
+    def ik(self, target, *, bounded=False):
         m,k,d = self.model,self.k,self.data
         k.qpos[:] = d.qpos
+        if bounded:
+            from scipy.optimize import lsq_linear
+            k.qpos[self.arm_q]=np.clip(k.qpos[self.arm_q],m.jnt_range[self.arm_j,0]+.001,m.jnt_range[self.arm_j,1]-.001)
         for _ in range(12):
             mujoco.mj_kinematics(m,k);mujoco.mj_comPos(m,k)
             mujoco.mj_jacBody(m,k,self.jp,self.jr,self.hand)
             R = k.xmat[self.hand].reshape(3,3)
             orientation = .5*sum((np.cross(R[:,i],self.hand_rotation[:,i]) for i in range(3)),np.zeros(3))
+            if bounded:
+                qa,qb,qi,qe=np.zeros(4),np.zeros(4),np.zeros(4),np.zeros(4)
+                mujoco.mju_mat2Quat(qa,self.hand_rotation.ravel())
+                mujoco.mju_mat2Quat(qb,R.ravel())
+                mujoco.mju_negQuat(qi,qb)
+                mujoco.mju_mulQuat(qe,qa,qi)
+                orientation=np.zeros(3)
+                mujoco.mju_quat2Vel(orientation,qe,1.)
+                orientation/=max(1.,np.linalg.norm(orientation))
+
             error = np.r_[target-k.xpos[self.hand], .3*orientation]
             J = np.vstack([self.jp[:,self.arm_v],.3*self.jr[:,self.arm_v]])
-            delta = J.T@np.linalg.solve(J@J.T+np.eye(6)*1e-5,error)
-            k.qpos[self.arm_q] = np.clip(k.qpos[self.arm_q]+np.clip(delta,-.12,.12),
-                                      m.jnt_range[self.arm_j,0]+.001,m.jnt_range[self.arm_j,1]-.001)
+            if bounded:
+                if np.linalg.norm(error)<1e-5:break
+                q=k.qpos[self.arm_q]
+                lower=np.maximum(-.12,m.jnt_range[self.arm_j,0]+.001-q)
+                upper=np.minimum(.12,m.jnt_range[self.arm_j,1]-.001-q)
+                # Solve with active joint bounds instead of clipping an
+                # unconstrained step, which stalled near the wrist limits.
+                A=np.vstack([J,np.eye(len(q))*.003])
+                b=np.r_[error,np.zeros(len(q))]
+                delta=lsq_linear(A,b,bounds=(lower,upper),method='bvls',tol=1e-7,max_iter=20).x
+                k.qpos[self.arm_q]+=delta
+            else:
+                delta = J.T@np.linalg.solve(J@J.T+np.eye(6)*1e-5,error)
+                k.qpos[self.arm_q] = np.clip(k.qpos[self.arm_q]+np.clip(delta,-.12,.12),
+                                          m.jnt_range[self.arm_j,0]+.001,m.jnt_range[self.arm_j,1]-.001)
             if np.linalg.norm(error) < 1e-5:break
         return k.qpos[self.arm_q].copy()
 
@@ -272,6 +307,10 @@ class CanPickup:
 
     def step(self, task_time=None):
         t = round(self.data.time if task_time is None else task_time, 9)
+        if self.multi_cans and t>=18.:
+            if self.place_phase is None:self.begin_place()
+            self.place_step()
+            return
         stages = [('SETTLE',2.,self.initial_hand,self.initial_hand,0.,0.),
                   ('RAISE',3.,self.initial_hand,self.raise_hand,0.,0.),
                   ('PREGRASP',3.,self.raise_hand,self.pre,0.,0.),
@@ -301,21 +340,22 @@ class CanPickup:
             self.data.ctrl[:12] = self.standing.torque()
             mujoco.mj_step(self.model,self.data)
             return
-        self.state = 'RELEASE_CLEARANCE' if self.multi_cans and state=='LOWER' else state
+        self.state = state
         u = np.clip(elapsed/duration,0,1);u=u*u*(3-2*u)
         target = a+(b-a)*u;grip=g0+(g1-g0)*u
         thumb_grip = finger_grip = grip
-        if self.multi_cans and state in {'LOWER','RELEASE'}:
-            # Unfold above neighbouring cans. The free body settles onto the
-            # table under gravity; this is a clearance release, not insertion.
-            target = self.lift+(self.release_position-self.lift)*u if state=='LOWER' else self.release_position
-        elif self.multi_cans and state == 'RETRACT':
-            target = self.release_position+(self.raise_hand-self.release_position)*u
-        if state != 'SETTLE' and self.standing.tick%5==0:
+        self.wrist_target = target.copy()
+        if state=='RAISE' and self.multi_cans and self.arm_side=='left' and abs(self.pick_position[1])<.17:
+            self.ctrl[self.arm_a]=self.initial_arm+(self.raise_pose-self.initial_arm)*u
+            self.wrist_target=None # Pause retains this empty-arm joint posture.
+        elif state != 'SETTLE' and self.standing.tick%5==0:
             self.ctrl[self.arm_a] = self.ik(target)
         for joint,closed in zip(('thumb_0','thumb_1','thumb_2','index_0','index_1','middle_0','middle_1'), self.grasp_spec.grip):
             self.ctrl[self.model.actuator(self.arm_side+'_hand_'+joint+'_joint').id] = (thumb_grip if joint.startswith('thumb') else finger_grip)*closed*(-1 if self.arm_side=='left' and joint!='thumb_0' else 1)
         self.advance_controls()
+        if state=='RAISE' and elapsed>2.7:self.raised_pose=self.data.qpos[self.arm_q].copy()
+        if state in {'RAISE','PREGRASP'} and self.standing.tick%150==0:
+            self.approach_poses.append(self.data.qpos[self.arm_q].copy())
         height = float(self.data.xpos[self.can_body,2])
         if state == 'HOLD':
             self._hold_ticks += 1
@@ -323,6 +363,205 @@ class CanPickup:
             forces=self.hand_contacts()
             self.samples.append(dict(height=height,**forces))
         self.success=bool(len(self.samples)>=60 and all(s['height']>self.CAN_CENTER[2]+.08 and s['thumb']>.05 and s['fingers']>.05 and s['table']<.1 and s['opposing'] for s in self.samples))
+
+    def can_table_gap(self):
+        """Lowest point of the physical cylinder above the known tabletop."""
+        axis_z = float(self.data.xmat[self.can_body].reshape(3,3)[2,2])
+        extent = self.grasp_spec.half_height*abs(axis_z)+self.grasp_spec.radius*np.sqrt(max(0.,1-axis_z*axis_z))
+        return float(self.data.xpos[self.can_body,2]-extent-self.TABLE_TOP)
+
+    def begin_place(self):
+        self.place_phase = 'ALIGN'
+        self.place_elapsed = self.place_age = self.place_supported = self.place_airborne = 0.
+        self.placement_done = False
+        self.placement_events = []
+        self.placement_progress = 0.
+        self.place_start = self.data.xpos[self.hand].copy()
+        self.place_align = self.place_start.copy()
+        # Return to the camera-measured XY position, compensating the actual
+        # offset of the can inside the closed hand instead of dropping it.
+        self.place_align[:2] += self.pick_position[:2]-self.data.xpos[self.can_body,:2]
+        from scipy.spatial.transform import Rotation, Slerp
+        hand_r=self.data.xmat[self.hand].reshape(3,3).copy()
+        can_r=self.data.xmat[self.can_body].reshape(3,3).copy()
+        local_r=hand_r.T@can_r
+        yaw=np.arctan2(can_r[1,0],can_r[0,0])
+        c,s=np.cos(yaw),np.sin(yaw)
+        upright=np.array([[c,-s,0],[s,c,0],[0,0,1]])
+        desired_r=upright@local_r.T
+        self.place_rotation=Slerp([0.,1.],Rotation.from_matrix(np.stack([self.hand_rotation,desired_r])))
+        local_center=hand_r.T@(self.data.xpos[self.can_body]-self.place_start)
+        can_goal=self.data.xpos[self.can_body].copy()
+        can_goal[:2]=self.pick_position[:2]
+        self.place_align=can_goal-desired_r@local_center
+        self.place_lower = self.place_align.copy()
+        self.place_release = None
+        self.model.opt.noslip_iterations = 2
+
+    def _place_transition(self, phase):
+        contact=self.hand_contacts()
+        self.placement_events.append(dict(phase=phase,time=float(self.data.time),
+            tableForce=contact['table'],gap=self.can_table_gap(),
+            thumbForce=contact['thumb'],fingerForce=contact['fingers'],
+            up=float(self.data.xmat[self.can_body,8]),
+            canPosition=self.data.xpos[self.can_body].copy().tolist()))
+        self.place_motion_start=self.data.xpos[self.hand].copy()
+        if phase=='OPEN_AT_TABLE':self.hand_rotation=self.data.xmat[self.hand].reshape(3,3).copy()
+        self.place_phase = phase
+        self.place_elapsed = self.place_supported = 0.
+
+    def place_step(self):
+        """Contact-gated placement; no release while the can is airborne."""
+        dt = self.model.opt.timestep
+        phase,t = self.place_phase,self.place_elapsed
+        contact = self.hand_contacts()
+        supported = contact['table'] > self.grasp_spec.mass*9.81*.6
+        gap = self.can_table_gap()
+        can_joint = self.model.body_jntadr[self.can_body]
+        vertical_speed = abs(float(self.data.qvel[self.model.jnt_dofadr[can_joint]+2]))
+        ready = supported and gap<.003 and self.data.xmat[self.can_body,8]>.98 and vertical_speed<.025
+        if phase not in {'ALIGN','LOWER','VERIFY_SUPPORT'}:
+            self.place_airborne=self.place_airborne+dt if gap>.004 else 0.
+            if self.place_airborne>.04:
+                self.failure=f'Can lost table support during {phase}. Hand motion stopped; reset before retrying.'
+        smooth = lambda v: np.clip(v,0,1)**2*(3-2*np.clip(v,0,1))
+        thumb=fingers=1.
+        target=self.place_align.copy()
+        if phase=='ALIGN':
+            self.hand_rotation=self.place_rotation(float(smooth(t/1.2))).as_matrix()
+            target=self.place_start+(self.place_align-self.place_start)*smooth(t/1.2)
+            if t>=1.2 and np.linalg.norm(self.data.xpos[self.hand]-self.place_align)<.015:
+                self._place_transition('LOWER')
+            elif t>4.:self.failure='Placement alignment could not be reached. Release cancelled.'
+        elif phase=='LOWER':
+            target=self.place_align.copy()
+            target[2] -= min(.18,.035*t)
+            self.place_lower=target.copy()
+            self.place_supported = self.place_supported+dt if ready else 0.
+            if self.place_supported>=.12:
+                self.place_release=target.copy()
+                self._place_transition('VERIFY_SUPPORT')
+            elif t>6.:
+                self.failure = (
+                    f'Placement stopped: bottom gap={gap*1000:.1f} mm, '
+                    f'table force={contact["table"]:.2f} N '
+                    f'(needs >{self.grasp_spec.mass*9.81*.6:.2f} N), '
+                    f'upright={self.data.xmat[self.can_body,8]:.3f} (needs >0.98), '
+                    f'vertical speed={vertical_speed:.3f} m/s (needs <0.025), '
+                    f'opposing grip={contact["opposing"]}.'
+                )
+        elif phase=='VERIFY_SUPPORT':
+            target=self.place_release.copy()
+            self.place_supported=self.place_supported+dt if ready else 0.
+            if self.place_supported>=.2:
+                self._place_transition('OPEN_THUMB')
+            elif t>1.:
+                self.failure='Table support was not stable. Release cancelled.'
+        elif phase=='OPEN_THUMB':
+            target=self.place_release.copy()
+            thumb=1-smooth(t/.8)
+            if t>=.8:
+                self.place_partial=1.
+                self._place_transition('OPEN_AT_TABLE')
+        elif phase=='OPEN_AT_TABLE':
+            thumb=0.;fingers=self.place_partial*(1-smooth(t/1.2))
+            target=self.place_motion_start.copy()
+            clear=contact['fingers']<.1 and not contact['opposing']
+            self.place_supported=self.place_supported+dt if clear and ready else 0.
+            if t>=1.2 and self.place_supported>=.12:self._place_transition('PLAN_RETREAT')
+            elif t>3.:self.failure='Open hand has not cleared the placed can. Retreat cancelled.'
+        elif phase=='PLAN_RETREAT':
+            thumb=fingers=0.;target=self.place_motion_start.copy()
+            from backend.arm_retreat import EmptyArmPlanner
+            try:
+                planner=EmptyArmPlanner(self)
+                self.place_joint_path=planner.plan(self.data.qpos[self.arm_q].copy(),self.raised_pose,self.approach_poses)
+                self.place_path_index=1
+                self.place_segment_start=self.data.qpos[self.arm_q].copy()
+                self._place_transition('RETURN_EMPTY_ARM')
+            except RuntimeError as exc:
+                self.failure=f'Can is on the table, but arm return is blocked: {exc}'
+        elif phase=='RETURN_EMPTY_ARM':
+            thumb=fingers=0.
+            goal=self.place_joint_path[self.place_path_index]
+            duration=max(.7,1.5*float(np.max(np.abs(goal-self.place_segment_start)))/.65)
+            self.ctrl[self.arm_a]=self.place_segment_start+(goal-self.place_segment_start)*smooth(t/duration)
+            if t>=duration:
+                self.place_path_index+=1
+                if self.place_path_index>=len(self.place_joint_path):self._place_transition('NEUTRAL_THUMB')
+                else:
+                    self.place_segment_start=goal.copy()
+                    self.place_elapsed=0.
+        elif phase=='NEUTRAL_THUMB':
+            thumb=fingers=0.
+            if t>=.8:self._place_transition('PLAN_REST')
+        elif phase=='PLAN_REST':
+            thumb=fingers=0.
+            from backend.arm_retreat import EmptyArmPlanner
+            try:
+                planner=EmptyArmPlanner(self)
+                rest=self.rest_arms[self.arm_side].copy()
+                rest[0]=-.02
+                rest[1]=.35 if self.arm_side=='left' else -.35
+                self.place_joint_path=planner.plan(self.data.qpos[self.arm_q].copy(),rest,self.approach_poses)
+                self.place_path_index=1
+                self.place_segment_start=self.data.qpos[self.arm_q].copy()
+                self._place_transition('RETURN_REST')
+            except RuntimeError as exc:self.failure=f'Can is on the table, but rest return is blocked: {exc}'
+        elif phase=='RETURN_REST':
+            thumb=fingers=0.
+            goal=self.place_joint_path[self.place_path_index]
+            duration=max(.7,1.5*float(np.max(np.abs(goal-self.place_segment_start)))/.65)
+            self.ctrl[self.arm_a]=self.place_segment_start+(goal-self.place_segment_start)*smooth(t/duration)
+            if t>=duration:
+                self.place_path_index+=1
+                if self.place_path_index>=len(self.place_joint_path):self._place_transition('VERIFY_PLACED')
+                else:
+                    self.place_segment_start=goal.copy()
+                    self.place_elapsed=0.
+        elif phase=='VERIFY_PLACED':
+            thumb=fingers=0.;target=self.raise_hand.copy()
+            self.place_supported=self.place_supported+dt if ready else 0.
+            if self.place_supported>=.3:
+                self.placement_done=True
+                self._place_transition('COMPLETE')
+            elif t>2.:
+                self.failure='Placement was not verified on the table. Reset before retrying.'
+        else:
+            thumb=fingers=0.;target=self.raise_hand.copy()
+        if phase not in {'ALIGN','LOWER','VERIFY_SUPPORT'}:
+            self.model.opt.noslip_iterations=0
+        if self.failure:
+            self.state='FAILED'
+            self.hold_pose()
+            return
+        self.state='PLACE_'+self.place_phase
+        if phase in {'PLAN_RETREAT','RETURN_EMPTY_ARM','NEUTRAL_THUMB','PLAN_REST','RETURN_REST','VERIFY_PLACED','COMPLETE'}:
+            self.wrist_target=None
+        else:
+            self.wrist_target=target.copy()
+            if self.standing.tick%5==0:self.ctrl[self.arm_a]=self.ik(target,bounded=True)
+        for joint,closed in zip(('thumb_0','thumb_1','thumb_2','index_0','index_1','middle_0','middle_1'),self.grasp_spec.grip):
+            value=(thumb if joint.startswith('thumb') else fingers)*closed
+            if self.arm_side=='left' and joint!='thumb_0':value=-value
+            if joint=='thumb_1':
+                value+=(1-thumb)*(.65 if self.arm_side=='right' else -.65)
+                if phase=='NEUTRAL_THUMB':value=(.65 if self.arm_side=='right' else -.65)*(1-smooth(t/.8))
+                elif phase in {'PLAN_REST','RETURN_REST','VERIFY_PLACED','COMPLETE'}:value=0.
+            self.ctrl[self.model.actuator(self.arm_side+'_hand_'+joint+'_joint').id]=value
+        self.advance_controls()
+        self.place_elapsed+=dt
+        self.place_age+=dt
+        self.placement_progress=1. if self.placement_done else min(.97,self.place_age/18.)
+
+    def hold_pose(self):
+        """Retain the commanded world wrist pose while balance changes leg/root pose.
+
+        Finger targets stay closed. Only real arm joint torques support the can.
+        """
+        if self.wrist_target is not None and not self.failure and self.standing.tick%5==0:
+            self.ctrl[self.arm_a] = self.ik(self.wrist_target,bounded=self.place_phase is not None)
+        self.advance_controls()
 
     def advance_controls(self):
         self.data.ctrl[12:] = self.ctrl[12:]

@@ -37,9 +37,13 @@ def test_mobile_api_pickup_pause_hold_place_reset(monkeypatch):
         for _ in range(2137):controller.step()
         assert client.post('/robot/stop').json()['success']
         clock, targets, sim_time = controller._clock, controller.demo.ctrl.copy(), float(data.time)
+        finger_ids=[model.actuator(controller.demo.arm_side+'_hand_'+name+'_joint').id for name in
+                    ('thumb_0','thumb_1','thumb_2','index_0','index_1','middle_0','middle_1')]
+        wrist_target=controller.demo.wrist_target.copy()
         for _ in range(333):controller.step()
         assert controller._clock == clock
-        np.testing.assert_array_equal(controller.demo.ctrl,targets)
+        np.testing.assert_array_equal(controller.demo.ctrl[finger_ids],targets[finger_ids])
+        np.testing.assert_array_equal(controller.demo.wrist_target,wrist_target)
         assert data.time > sim_time+.6
         assert action('RESUME')['status'] == 'GRABBING'
         while controller._clock < 16.:

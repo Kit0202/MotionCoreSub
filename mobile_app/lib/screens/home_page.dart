@@ -674,7 +674,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
             const SizedBox(height: 10),
             const Text('All four cans are on the table. Choose the type to find and pick up. '
-                'Place releases above the table for clearance. Reset scene restores all cans.',
+                'Place lowers the can onto the table before opening the grip. Reset restores all cans.',
                 style: TextStyle(color: _muted, fontSize: 12, height: 1.5)),
             const SizedBox(height: 16),
             InputDecorator(

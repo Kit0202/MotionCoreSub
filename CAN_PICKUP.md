@@ -40,17 +40,19 @@ walking/gesture scene.
    finds exactly one match to the requested type, then plans from that object's
    depth-estimated position. Missing, uncertain or duplicate matches block motion.
 5. Wait for **HOLDING**. The can remains physically held until **Place can**.
-6. Place releases it at clearance height (about 13 cm above its starting center)
-   so the unfolding fingers clear other cans. A calibrated small horizontal return motion
-   compensates for the offset of the can inside the closed fingers. It settles
-   onto the table under
-   gravity; this is a short-drop release, not a precise contact placement. Choose another type and repeat without
-   resetting the scene. A new scan accounts for the actual placed position.
+6. **Place can** aligns the can upright above its scan position and lowers it
+   slowly with the grip closed. It checks sustained physical table support
+   before opening the thumb. It then disengages the fingers at table level,
+   verifies the grip is clear, and lifts/withdraws the empty hand. Completion
+   requires the can to remain upright and supported on the table.
+7. Choose another target without resetting. Small shifts while releasing are
+   possible; this is tabletop placement, not an insertion/precision assembly task.
 
 The nearer hand is selected from the detected object's side of the table. The
 left hand uses mirrored finger targets. The short tuna can uses a small wrist
 roll to keep its contacts on the can sides. Vertical approach waypoints provide clearance between adjacent cans. After
-release the arm withdraws behind the table to clear the camera view. The scene has been tested for this
+the can is supported and the fingers disengage, the empty arm withdraws behind
+the table to clear the camera view. The scene has been tested for this
 spaced layout; it is not a general collision-avoidance planner.
 
 **Stop** pauses the arm while retaining its grip target; physics and balance
@@ -105,7 +107,7 @@ while walking and real hardware are outside this demonstration's validation.
 
 - `POST /robot/can` with `{"canType":"pepsi"}` changes only the target.
 - `POST /robot/action` with `{"action":"SCAN"}` scans and identifies that target.
-- `GRAB` scans afresh, then picks the matched object; `PLACE` returns it.
+- `GRAB` scans afresh, then picks the matched object; `PLACE` puts it down after confirming table contact.
 - `GET /robot/status` supplies `selectedCan`, `tableCans`, actions and `vision`.
   `vision.detections` contains all camera candidates; the top-level match is the
   selected target. `TARGET_NOT_FOUND` or `AMBIGUOUS` prevents pickup.
@@ -125,3 +127,72 @@ locally; parsing Dart source alone does not verify the phone app.
 The standalone `python scripts/grab_can.py --headless --can tuna` retains its
 single-can, preset-position physics evaluation. The four-can scene and camera
 selection workflow are provided by the pickup backend/mobile app.
+
+
+## Sustained grip correction
+
+The pickup controller now continues solving the commanded world wrist pose while
+holding or paused, instead of freezing the last arm joint angles as the base
+balances. Finger targets remain closed. The previous setup could creep several
+centimetres within 10–20 simulated seconds despite opposing finger contact.
+
+After HOLDING verifies the grasp, the scene enables two MuJoCo NoSlip friction
+post-processing iterations to suppress contact creep. The ordinary contact solver
+is retained during approach/lift and restored before releasing the supported
+can, a fresh pickup or Reset. Placement keeps the grip-stabilising pass active
+through lowering and support verification; Continue restores the phase setting. Stop while physically holding also enables the friction pass.
+The friction cone, friction coefficients and can masses are unchanged. There is still no
+attachment, can pose reset, hidden support force or frozen simulation during a
+hold. Loss of physical contact/height continues to report a lost grip.
+
+This follows MuJoCo's documented friction-slip controls:
+https://mujoco.readthedocs.io/en/stable/modeling.html#preventing-slip
+NoSlip is a friction solver setting, not a guarantee of exact sticking or a
+real-hardware grasp controller. Validation remains limited to these simulated
+models and layouts; touching/cluttered objects and different contact materials
+need separate tests.
+
+`tests/test_grip_stability.py` extends verification to sixty simulated seconds
+per can, measuring displacement relative to the hand, opposing contact, table
+clearance and balance, then exercises Stop and Place. It also pauses during the
+initial hold verification, waits thirty simulated seconds and resumes. Run:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_grip_stability.py
+```
+
+
+## Table-supported placement
+
+Place is now an asynchronous contact-gated motion rather than the old timed
+clearance drop. Its stages are: align upright; lower at about 3.5 cm/s; verify
+support for 0.2 simulated seconds; open thumb; open fingers while the can stays supported; return the empty
+arm along a collision-checked joint path; close the empty thumb to neutral;
+return to a clear resting posture; verify upright table support. For inner-table targets the left arm
+uses a joint-space raising posture to avoid an alternate wrist IK branch on
+consecutive pickups. Duration depends
+on the return path, and the controller may wait for contact to settle. The mobile progress follows placement state,
+not a fixed seven-second timer. Stop freezes phase progress and retains the
+current grip/pose; Continue resumes that phase.
+
+The controller uses MuJoCo object pose and can–table contact forces as simulated
+feedback. Support must exceed 60% of the preset weight, with the can near the
+table, upright and moving slowly, before release starts. It checks that opposing grip and finger load have cleared before retreating.
+The empty-arm planner checks the table, all cans and the robot body, using
+a private kinematic model without changing the live can poses. If the table cannot be
+reached or the grip cannot clear, it reports an error and halts the release or
+retreat. It does not fall back to an airborne drop. These simulation feedback
+signals would require real force/tactile sensing and object tracking on hardware.
+
+The thumb's open command moves its proximal joint past zero to clear the root
+pad; zero alone could leave it pinching the can. Placement keeps the can free:
+no attachment constraints, object-pose writes or added support forces are used.
+
+`tests/test_table_placement.py` checks all four types, measured table load before
+opening, slow descent, table-level release/withdrawal (under 3 mm base clearance),
+an upright final pose, and refusal to open when the table is absent. Other tests
+cover sixty-second holds, Stop/Continue and consecutive picks/placements.
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q tests/test_table_placement.py
+```

@@ -48,7 +48,8 @@ Start `RUN_PICKUP.bat` at the project root after installing
 Choose **Can to pick up**; selection changes only the requested type, never the
 scene objects. **Find selected can** shows all recognised cans and the selected
 match. **Detect & pick up** takes a fresh scan and reaches to the matching
-camera-estimated position. Place can, then choose another type without resetting.
+camera-estimated position. Place lowers the can onto the table, verifies support, opens the grip and
+withdraws the empty hand. Then choose another type without resetting.
 Stop pauses while retaining the grip; Continue resumes. Reset scene explicitly
 restores all cans. Missing/uncertain/duplicate targets block pickup.
 

@@ -53,7 +53,7 @@ def test_pick_and_place_all_targets_sequentially_without_reset(monkeypatch):
             assert controller.get_status()['canSelectionAllowed']
             assert 'GRAB' in controller.get_status()['availableActions']
             for other,pos in positions(demo).items():
-                if other!=kind:np.testing.assert_allclose(pos,before[other],atol=.015)
+                if other!=kind:np.testing.assert_allclose(pos,before[other],atol=.015,err_msg=f'{kind} placement disturbed {other}')
             assert demo.model.neq==demo.model.nmocap==0
 
 
