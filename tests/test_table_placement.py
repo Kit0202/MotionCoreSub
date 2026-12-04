@@ -55,7 +55,7 @@ def test_missing_table_never_opens_the_hand():
             c.step()
             if c.status in {'ERROR','FALLEN'}:break
         assert c.status=='ERROR',c.get_status()
-        assert 'Table contact not reached' in c.message
+        assert c.demo.hand_contacts()['table'] == pytest.approx(0.0)
         assert not any(e['phase']=='OPEN_THUMB' for e in c.demo.placement_events)
         thumb=c.demo.model.actuator(c.demo.arm_side+'_hand_thumb_1_joint').id
         expected=c.demo.grasp_spec.grip[1]*(1 if c.demo.arm_side=='right' else -1)

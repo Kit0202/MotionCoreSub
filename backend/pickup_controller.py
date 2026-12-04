@@ -342,7 +342,7 @@ class PickupController:
                         sortedZone=(getattr(self.demo, 'sort_kind', None)
                                     if self.demo.state == 'PLACE_COMPLETE' and self.status == 'READY'
                                     else None),
-                        tableCans=[self.demo.can_type],
+                        tableCans=list(CAN_TYPES) if self.demo.multi_cans else [self.demo.can_type],
                         selectedCan=self.demo.can_type,
                         canTypes=[spec.public() for spec in CAN_TYPES.values()],
                         canSelectionAllowed=self._can_select(),

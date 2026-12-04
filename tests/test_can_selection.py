@@ -79,7 +79,10 @@ def test_selection_validation_pause_and_reset(monkeypatch):
 
 
 def test_normal_motion_scene_rejects_can_selection(monkeypatch):
-    from test_server import FakeController
-    monkeypatch.setattr(server,'create_controller',FakeController)
+    class MotionController:
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(server, 'create_controller', MotionController)
     with TestClient(server.app) as client:
         assert not client.post('/robot/can',json={'canType':'tuna'}).json()['success']
