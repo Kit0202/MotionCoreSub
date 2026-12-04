@@ -64,7 +64,7 @@ app.add_middleware(
 
 
 class RobotCommand(BaseModel):
-    action: Literal["WALK", "STOP", "STAND", "WAVE", "SALUTE", "GRAB", "PLACE", "RESET", "RESUME", "SCAN"]
+    action: Literal["WALK", "STOP", "STAND", "WAVE", "SALUTE", "GRAB", "PLACE", "RESET", "RESUME", "SCAN", "START_SEQUENCE", "NEXT_CAN"]
     speed: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
