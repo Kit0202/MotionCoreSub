@@ -29,7 +29,7 @@ class CanPickup:
     GRIP_OFFSET = np.array([.13, .04, 0.])
 
     # Spaced tabletop pairs on either side of the robot.
-    CAN_POSITIONS = {'cola':(.40,-.23), 'tuna':(.35,-.10),
+    CAN_POSITIONS = {'cola':(.40,-.23), 'tuna':(.40,-.07),
                      '100plus':(.35,.10), 'pepsi':(.40,.23)}
 
     def __init__(self, can_type='cola', *, multi_cans=False):
@@ -370,17 +370,27 @@ class CanPickup:
         extent = self.grasp_spec.half_height*abs(axis_z)+self.grasp_spec.radius*np.sqrt(max(0.,1-axis_z*axis_z))
         return float(self.data.xpos[self.can_body,2]-extent-self.TABLE_TOP)
 
-    def begin_place(self):
+    SORT_XY = {
+        'cola': (.37, -.23), 'pepsi': (.37, -.13),
+        '100plus': (.37, -.03), 'tuna': (.40, -.18),
+    }
+    SORT_HALF_WIDTH = .048
+
+    def begin_place(self, sort_kind=None):
+        self.sort_kind = sort_kind
+        goal_xy = self.pick_position[:2] if sort_kind is None else self.SORT_XY[sort_kind]
         self.place_phase = 'ALIGN'
         self.place_elapsed = self.place_age = self.place_supported = self.place_airborne = 0.
         self.placement_done = False
+        self.pepsi_y_correction = 0.0
+        self.lower_x_correction = 0.0
         self.placement_events = []
         self.placement_progress = 0.
         self.place_start = self.data.xpos[self.hand].copy()
         self.place_align = self.place_start.copy()
         # Return to the camera-measured XY position, compensating the actual
         # offset of the can inside the closed hand instead of dropping it.
-        self.place_align[:2] += self.pick_position[:2]-self.data.xpos[self.can_body,:2]
+        self.place_align[:2] += goal_xy-self.data.xpos[self.can_body,:2]
         from scipy.spatial.transform import Rotation, Slerp
         hand_r=self.data.xmat[self.hand].reshape(3,3).copy()
         can_r=self.data.xmat[self.can_body].reshape(3,3).copy()
@@ -392,7 +402,18 @@ class CanPickup:
         self.place_rotation=Slerp([0.,1.],Rotation.from_matrix(np.stack([self.hand_rotation,desired_r])))
         local_center=hand_r.T@(self.data.xpos[self.can_body]-self.place_start)
         can_goal=self.data.xpos[self.can_body].copy()
-        can_goal[:2]=self.pick_position[:2]
+        can_goal[:2]=goal_xy
+        if sort_kind == 'tuna':
+            # Lower the approach by up to 25 mm while keeping the
+            # upright can's base at least 50 mm above the tabletop.
+            min_center_z = self.TABLE_TOP + self.grasp_spec.half_height + 0.050
+            can_goal[2] = max(can_goal[2] - 0.025, min_center_z)
+        print(
+            f"[PLACE] file={__file__} detected={sort_kind} "
+            f"configured={self.SORT_XY.get(sort_kind)} "
+            f"applied={can_goal[:2].round(3).tolist()}",
+            flush=True,
+        )
         self.place_align=can_goal-desired_r@local_center
         self.place_lower = self.place_align.copy()
         self.place_release = None
@@ -432,10 +453,46 @@ class CanPickup:
             target=self.place_start+(self.place_align-self.place_start)*smooth(t/1.2)
             if t>=1.2 and np.linalg.norm(self.data.xpos[self.hand]-self.place_align)<.015:
                 self._place_transition('LOWER')
-            elif t>4.:self.failure='Placement alignment could not be reached. Release cancelled.'
+            elif t > 4.:
+                actual = self.data.xpos[self.hand].copy()
+                goal = self.place_align
+                error_mm = (goal - actual) * 1000
+                self.failure = (
+                    f'{self.sort_kind or self.can_type} alignment failed. '
+                    f'Wrist actual XYZ (m)={actual.round(3).tolist()}, '
+                    f'goal XYZ (m)={goal.round(3).tolist()}, '
+                    f'goal minus actual XYZ (mm)={error_mm.round(1).tolist()}, '
+                    f'total error={np.linalg.norm(error_mm):.1f} mm '
+                    f'(required <15 mm). Release cancelled.'
+                )
         elif phase=='LOWER':
-            target=self.place_align.copy()
-            target[2] -= min(.18,.035*t)
+            target = self.place_align.copy()
+
+            if self.sort_kind == 'tuna':
+                # Correct horizontal drift while the can is above the table.
+                if gap > 0.003 and contact['table'] < 0.1:
+                    goal_x = self.SORT_XY['tuna'][0]
+                    can_x = float(self.data.xpos[self.can_body, 0])
+                    error_x = goal_x - can_x
+                    correction_rate = np.clip(3.0 * error_x, -0.025, 0.025)
+                    self.lower_x_correction = float(np.clip(
+                        self.lower_x_correction + correction_rate * dt,
+                        -0.025, 0.025,
+                    ))
+                target[0] += self.lower_x_correction
+
+            if self.sort_kind == 'pepsi':
+                if gap > 0.003 and contact['table'] < 0.1:
+                    goal_y = self.SORT_XY['pepsi'][1]
+                    can_y = float(self.data.xpos[self.can_body, 1])
+                    error_y = goal_y - can_y
+                    rate = np.clip(3.0 * error_y, -0.025, 0.025)
+                    self.pepsi_y_correction = float(np.clip(
+                        self.pepsi_y_correction + rate * dt, -0.030, 0.030
+                    ))
+                target[1] += self.pepsi_y_correction
+
+            target[2] -= min(.18, .035*t)
             self.place_lower=target.copy()
             self.place_supported = self.place_supported+dt if ready else 0.
             if self.place_supported>=.12:
@@ -454,6 +511,30 @@ class CanPickup:
             target=self.place_release.copy()
             self.place_supported=self.place_supported+dt if ready else 0.
             if self.place_supported>=.2:
+                if self.sort_kind is not None:
+                    center_xy = self.data.xpos[self.can_body, :2]
+                    goal_xy = np.asarray(self.SORT_XY[self.sort_kind])
+                    delta_xy = center_xy - goal_xy
+                    radius = float(self.model.geom_size[self.can_geom, 0])
+                    if np.max(np.abs(delta_xy)) + radius > self.SORT_HALF_WIDTH:
+                        self.failure = (
+                            f'{self.sort_kind} outside zone before release. '
+                            f'Can XY={center_xy.round(3).tolist()} m, '
+                            f'goal XY={goal_xy.tolist()} m, '
+                            f'can minus goal={(delta_xy * 1000).round(1).tolist()} mm. '
+                            'Release cancelled.'
+                        )
+                        for event in self.placement_events:
+                            if event['phase'] in ('LOWER', 'VERIFY_SUPPORT'):
+                                xy = np.asarray(event['canPosition'][:2])
+                                error_mm = (xy - goal_xy) * 1000
+                                self.failure += (
+                                    f" | entering {event['phase']}: "
+                                    f"XY error={error_mm.round(1).tolist()} mm"
+                                )
+                        self.state = 'FAILED'
+                        self.hold_pose()
+                        return
                 self._place_transition('OPEN_THUMB')
             elif t>1.:
                 self.failure='Table support was not stable. Release cancelled.'
@@ -520,13 +601,34 @@ class CanPickup:
                     self.place_segment_start=goal.copy()
                     self.place_elapsed=0.
         elif phase=='VERIFY_PLACED':
-            thumb=fingers=0.;target=self.raise_hand.copy()
-            self.place_supported=self.place_supported+dt if ready else 0.
-            if self.place_supported>=.3:
-                self.placement_done=True
+            thumb = fingers = 0.
+            target = self.raise_hand.copy()
+            verified = ready
+            detail = 'Table support or upright position was not stable.'
+            if self.sort_kind is not None:
+                center = self.data.xpos[self.can_body, :2]
+                offset = float(np.max(np.abs(center - self.SORT_XY[self.sort_kind])))
+                radius = float(self.model.geom_size[self.can_geom, 0])
+                fits = offset + radius <= self.SORT_HALF_WIDTH
+                adr = int(self.model.jnt_dofadr[can_joint])
+                velocity = self.data.qvel[adr:adr + 6]
+                resting = (np.linalg.norm(velocity[:3]) < .025
+                           and np.linalg.norm(velocity[3:]) < .15)
+                released = max(contact['thumb'], contact['fingers']) < .1
+                verified = ready and fits and resting and released
+                detail = (f'{self.sort_kind} zone: offset={offset*1000:.1f} mm, '
+                          f'fits={fits}, resting={resting}, released={released}, '
+                          f'tableReady={ready}.')
+            self.place_supported = self.place_supported + dt if verified else 0.
+            if self.place_supported >= .3:
+                self.placement_done = True
                 self._place_transition('COMPLETE')
-            elif t>2.:
-                self.failure='Placement was not verified on the table. Reset before retrying.'
+            elif t > 2.:
+                self.failure = 'Placement verification failed. ' + detail
+                for event in self.placement_events:
+                    xy = np.asarray(event['canPosition'][:2]).round(3).tolist()
+                    print(f"[TUNA TRACE] {event['phase']} can XY={xy}", flush=True)
+
         else:
             thumb=fingers=0.;target=self.raise_hand.copy()
         if phase not in {'ALIGN','LOWER','VERIFY_SUPPORT'}:
