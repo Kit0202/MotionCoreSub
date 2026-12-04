@@ -1,3 +1,5 @@
+import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -20,6 +22,7 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   late final DashboardController model;
+  String _voiceLanguage = 'en-US';
 
   @override
   void initState() {
@@ -661,10 +664,134 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     ],
   );
 
+
+  bool _voiceBusy = false;
+  String _voiceText = '';
+
+  Future<void> _listenForCommand() async {
+    if (_voiceBusy) return;
+    setState(() => _voiceBusy = true);
+    try {
+      final words = await const MethodChannel('motioncore/voice')
+          .invokeMethod<String>('listen', {'language': _voiceLanguage});
+      if (!mounted || words == null || words.trim().isEmpty) return;
+
+      final phrase = words.toLowerCase()
+          .replaceAll(RegExp(r'[.,!?]'), '')
+          .replaceAll('-', ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+            final command = words.toLowerCase()
+          .replaceAll(RegExp(r'[，。！？、,.!?]'), '')
+          .replaceAll('-', ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+
+      // Mandarin speech recognition sometimes inserts spaces between words.
+      final key = command.contains(RegExp(r'[\u3400-\u9fff]'))
+          ? command.replaceAll(' ', '')
+          : command;
+
+      const targets = {
+        '拿起百事可乐': 'pepsi',
+        '请拿起百事可乐': 'pepsi',
+        '拿起百事可樂': 'pepsi',
+        '請拿起百事可樂': 'pepsi',
+        '拿起可口可乐': 'cola',
+        '请拿起可口可乐': 'cola',
+        '拿起可口可樂': 'cola',
+        '請拿起可口可樂': 'cola',
+        'pick up pepsi': 'pepsi',
+        'pick up coke': 'cola',
+        'pick up cola': 'cola',
+        'pick up coca cola': 'cola',
+      };
+
+      const placeCommands = {
+        '放下', '放下它', '把它放下', '请放下', '请把它放下',
+        '請放下', '請把它放下', 'place it', 'please place it',
+      };
+
+      final target = targets[key];
+      final place = placeCommands.contains(key);
+      setState(() => _voiceText = 'Heard "$words"');
+
+      if (target == null && !place) {
+        setState(() => _voiceText += '. Try "Pick up Pepsi", "Pick up Coke", or "Place it".');
+        return;
+      }
+
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Heard "$words"'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Run command'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || confirmed != true) return;
+
+      await model.refresh();
+      if (!mounted) return;
+
+      if (target != null && model.status?.selectedCan != target &&
+          model.canSelectCan && model.canPickupAction('GRAB')) {
+        await model.selectCan(target);
+        if (!mounted || model.commandFailed) return;
+      }
+
+      final action = place ? 'PLACE' : 'GRAB';
+      final ready = place
+          ? model.status?.holding == true
+          : model.status?.selectedCan == target;
+      if (ready && model.canPickupAction(action)) {
+        await model.sendAction(action);
+      } else {
+        setState(() => _voiceText += '. Command unavailable in the current robot state.');
+      }
+    } on PlatformException catch (error) {
+      if (mounted) {
+        setState(() => _voiceText = error.message ?? 'Voice input unavailable.');
+      }
+    } finally {
+      if (mounted) setState(() => _voiceBusy = false);
+    }
+  }
+
   Widget _pickupControls() => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
       _section('02', 'Can pickup', Icons.local_drink_outlined),
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+        SegmentedButton<String>(
+          segments: const [
+            ButtonSegment(value: 'en-US', label: Text('English')),
+            ButtonSegment(value: 'zh-CN', label: Text('中文')),
+          ],
+          selected: {_voiceLanguage},
+          onSelectionChanged: (selection) {
+            setState(() => _voiceLanguage = selection.single);
+          },
+        ),
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
+        OutlinedButton.icon(
+          onPressed: !_voiceBusy &&
+                  (model.canPickupAction('GRAB') || model.canPickupAction('PLACE'))
+              ? _listenForCommand
+              : null,
+          icon: const Icon(Icons.mic),
+          label: const Text('Voice command'),
+        ),
+      if (_voiceText.isNotEmpty) Text(_voiceText),
+
       const SizedBox(height: 14),
       _panel(
         child: Column(

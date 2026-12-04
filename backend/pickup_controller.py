@@ -1,5 +1,6 @@
 """Phone-controlled pickup in one persistent articulated-hand scene."""
 import math
+import random
 from contextlib import nullcontext
 import os
 import threading
@@ -20,7 +21,21 @@ class PickupController:
         self._thread = None
         self._viewer = None
         self.viewer_enabled = (os.getenv('MOTIONCORE_VIEWER', '0') == '1') if viewer is None else viewer
-        self.demo = CanPickup(multi_cans=True)
+        self.demo = CanPickup(can_type='tuna', multi_cans=False)
+        sort_mode = os.getenv('MOTIONCORE_SORT', '').strip()
+        pools = {
+            '': (),
+            '2': ('cola', 'pepsi'),
+            '3': ('cola', 'pepsi', '100plus'),
+            '4': ('cola', 'pepsi', '100plus', 'tuna'),
+        }
+        if sort_mode not in pools:
+            raise ValueError('MOTIONCORE_SORT must be empty, 2, 3, or 4')
+        self._sort_pool = pools[sort_mode]
+        self.demo = CanPickup(can_type='cola', multi_cans=(sort_mode == ''))
+        self._sequence = []
+        self._sequence_index = 0
+        self._sequence_placed = False
         self._initial_qpos = self.demo.data.qpos.copy()
         self._initial_ctrl = self.demo.ctrl.copy()
         self._initial_hand = self.demo.initial_hand.copy()
@@ -46,7 +61,15 @@ class PickupController:
         viewer = self._viewer
         return viewer.lock() if viewer is not None else nullcontext()
 
+    def _present_sequence_can(self, kind):
+        self.demo.configure_can(kind)
+        joint = self.demo.model.joint(self.demo.can_name('can_free'))
+        start = int(joint.qposadr[0])
+        self._initial_qpos[start:start + 3] = self.demo.CAN_CENTER
+        self._reset()
+
     def _reset(self):
+        self._sequence_placed = False
         d, m = self.demo.data, self.demo.model
         m.opt.noslip_iterations = 0
         mujoco.mj_resetData(m, d)
@@ -85,10 +108,14 @@ class PickupController:
             return ['STOP', 'RESUME', 'RESET']
         if self._holding:
             return ['STOP', 'PLACE', 'RESET']
-        return ['STOP', 'STAND', 'RESET'] + ([] if self._used else ['SCAN', 'GRAB'])
+        if self._sequence and self._sequence_placed:
+            more = self._sequence_index + 1 < len(self._sequence)
+            return ['STOP', 'RESET', 'NEXT_CAN' if more else 'START_SEQUENCE']
+        extra = [] if self._sequence or self._used else ['START_SEQUENCE']
+        return extra + ['STOP', 'STAND', 'RESET'] + ([] if self._used else ['SCAN', 'GRAB'])
 
     def _can_select(self):
-        return bool(not self.error and self.status in {'READY','STOPPED'}
+        return bool(not self._sequence and not self.error and self.status in {'READY','STOPPED'}
                     and self._mode is None and self._paused is None and not self._holding)
 
     def select_can(self, can_type):
@@ -111,7 +138,17 @@ class PickupController:
         with self._lock:
             if action not in self._actions():
                 return {'success': False, 'message': 'That action is unavailable now. '+self.message}
-            if action == 'RESET':
+            if action in {'START_SEQUENCE', 'NEXT_CAN'}:
+                with self._view_lock():
+                    if action == 'START_SEQUENCE':
+                        pool = self._sort_pool or list(CAN_TYPES)
+                        self._sequence = random.sample(pool, len(pool))
+                        self._sequence_index = 0
+                    else:
+                        self._sequence_index += 1
+                    self._present_sequence_can(self._sequence[self._sequence_index])
+                self.message = f'Can {self._sequence_index + 1} of {len(self._sequence)} ready.'
+            elif action == 'RESET':
                 with self._view_lock():
                     self._reset()
             elif action == 'STOP':
@@ -140,7 +177,12 @@ class PickupController:
                 self._jpeg = None
                 self.message = 'Recognising the can before moving.'
             elif action == 'PLACE':
-                self.demo.begin_place()
+                kind = None
+                if self._sort_pool and self._sequence:
+                    kind = self.vision.get('detectedCan')
+                    if self.vision.get('status') != 'DETECTED' or kind not in self._sort_pool:
+                        return {'success': False, 'message': 'No verified camera destination.'}
+                self.demo.begin_place(kind)
                 self._clock = 18.
                 self._mode = 'PLACE'
                 self.status = 'PLACING'
@@ -160,7 +202,11 @@ class PickupController:
                 self._renderer = mujoco.Renderer(self.demo.model, height=HEIGHT, width=WIDTH)
             if self._detector is None:
                 self._detector = CanVision()
-            result, jpeg = self._detector.detect(*camera_frame(self._renderer,self.demo.model,self.demo.data),target=self.demo.can_type)
+            target = None if self._sort_pool else self.demo.can_type
+            result, jpeg = self._detector.detect(
+                *camera_frame(self._renderer, self.demo.model, self.demo.data),
+                target=target,
+            )
             self._frame_id += 1
             self.vision = {**result, 'frameId':self._frame_id}
             self._jpeg = jpeg
@@ -268,6 +314,7 @@ class PickupController:
                     self._mode = None
                     self.status = 'READY'
                     self._used = False
+                    self._sequence_placed = True
                     self.message = 'Can placed. Choose any target for the next pickup.'
             else:
                 self.demo.hold_pose()
@@ -292,7 +339,10 @@ class PickupController:
                         simulationAvailable=not bool(self.error), rlReady=False,
                         phase=self.demo.state,
                         vision=dict(self.vision),
-                        tableCans=list(CAN_TYPES),
+                        sortedZone=(getattr(self.demo, 'sort_kind', None)
+                                    if self.demo.state == 'PLACE_COMPLETE' and self.status == 'READY'
+                                    else None),
+                        tableCans=[self.demo.can_type],
                         selectedCan=self.demo.can_type,
                         canTypes=[spec.public() for spec in CAN_TYPES.values()],
                         canSelectionAllowed=self._can_select(),
@@ -302,6 +352,25 @@ class PickupController:
     def get_telemetry(self):
         with self._lock:
             return {**self._telemetry, 'available':not bool(self.error)}
+
+    def _draw_sort_zones(self, viewer):
+        scene = viewer.user_scn
+        for kind in self._sort_pool:
+            x, y = self.demo.SORT_XY[kind]
+            z = self.demo.TABLE_TOP + .001
+            half = self.demo.SORT_HALF_WIDTH
+            for shape, size, pos, color in (
+                    (mujoco.mjtGeom.mjGEOM_BOX, [half, half, .0002],
+                     [x, y, z], [.8, .85, .7, .35]),
+                    (mujoco.mjtGeom.mjGEOM_LABEL, [0, 0, 0],
+                     [x, y-half, z+.004], [1, 1, 1, 1])):
+                geom = scene.geoms[scene.ngeom]
+                mujoco.mjv_initGeom(geom, shape, np.array(size, dtype=float),
+                                    np.array(pos), np.eye(3).ravel(),
+                                    np.array(color, dtype=np.float32))
+                if shape == mujoco.mjtGeom.mjGEOM_LABEL:
+                    geom.label = kind
+                scene.ngeom += 1
 
     def _run(self):
         viewer = None
@@ -314,6 +383,8 @@ class PickupController:
                 viewer.cam.distance = 2.1
                 viewer.cam.azimuth = 145
                 viewer.cam.elevation = -12
+                with viewer.lock():
+                    self._draw_sort_zones(viewer)
             next_tick = next_sync = time.perf_counter()
             while not self._quit.is_set():
                 self.step()
