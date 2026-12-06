@@ -25,11 +25,11 @@ def gravity_orientation(quat):
 
 
 class G1Policy:
-    def __init__(self, assets=ASSETS, model=None):
+    def __init__(self, assets=ASSETS, model=None, *, data=None):
         assets = Path(assets)
         cfg = yaml.safe_load((assets/'g1_motioncore.yaml').read_text(encoding='utf-8'))
         self.model = model if model is not None else mujoco.MjModel.from_xml_path(str(assets/cfg['xml_path']))
-        self.data = mujoco.MjData(self.model)
+        self.data = mujoco.MjData(self.model) if data is None else data
         self.model.opt.timestep = float(cfg['simulation_dt'])
         self.decimation = int(cfg['control_decimation'])
         if model is None and (self.model.nu, self.model.nq, self.model.nv) != (12, 19, 18):
@@ -62,6 +62,31 @@ class G1Policy:
         self.feet = [self.model.body(s+'_ankle_roll_link').id for s in ('left', 'right')]
         mujoco.mj_forward(self.model, self.data)
 
+    def reset_gait(self):
+        self.counter = 0
+        self.action[:] = 0.
+        if hasattr(self.policy, 'reset_memory'):
+            self.policy.reset_memory()
+
+    def walking_torques(self, command):
+        d = self.data
+        dt = self.model.opt.timestep
+        if self.counter % self.decimation == 0:
+            self.obs[:3] = d.qvel[3:6]*self.cfg['ang_vel_scale']
+            self.obs[3:6] = gravity_orientation(d.qpos[3:7])
+            self.obs[6:9] = np.asarray(command)*self.cfg['cmd_scale']
+            self.obs[9:21] = (d.qpos[self.leg_q]-self.default)*self.cfg['dof_pos_scale']
+            self.obs[21:33] = d.qvel[self.leg_v]*self.cfg['dof_vel_scale']
+            self.obs[33:45] = self.action
+            phase = 2*math.pi*((self.counter*dt) % .8)/.8
+            self.obs[45:47] = [math.sin(phase), math.cos(phase)]
+            with torch.inference_mode():
+                self.action = self.policy(torch.from_numpy(self.obs).unsqueeze(0)).cpu().numpy().reshape(12).copy()
+            if not np.isfinite(self.action).all():
+                raise RuntimeError('Policy produced non-finite joint commands.')
+            self.target = self.action*self.cfg['action_scale']+self.default
+        return (self.target-d.qpos[self.leg_q])*self.kp-d.qvel[self.leg_v]*self.kd
+
     def step(self, speed, ramp=True, balance_command=None, leg_torque=None):
         speed = float(speed)
         if not math.isfinite(speed) or not 0 <= speed <= 1:
@@ -72,21 +97,8 @@ class G1Policy:
         self.command_speed += float(np.clip(speed-self.command_speed, -.5*dt, .5*dt)) if ramp else speed-self.command_speed
         d = self.data
         if leg_torque is None:
-            if self.counter % self.decimation == 0:
-                self.obs[:3] = d.qvel[3:6]*self.cfg['ang_vel_scale']
-                self.obs[3:6] = gravity_orientation(d.qpos[3:7])
-                self.obs[6:9] = np.asarray([self.command_speed, 0, 0] if balance_command is None else balance_command)*self.cfg['cmd_scale']
-                self.obs[9:21] = (d.qpos[self.leg_q]-self.default)*self.cfg['dof_pos_scale']
-                self.obs[21:33] = d.qvel[self.leg_v]*self.cfg['dof_vel_scale']
-                self.obs[33:45] = self.action
-                phase = 2*math.pi*((self.counter*dt) % .8)/.8
-                self.obs[45:47] = [math.sin(phase), math.cos(phase)]
-                with torch.inference_mode():
-                    self.action = self.policy(torch.from_numpy(self.obs).unsqueeze(0)).cpu().numpy().reshape(12).copy()
-                if not np.isfinite(self.action).all():
-                    raise RuntimeError('Policy produced non-finite joint commands.')
-                self.target = self.action*self.cfg['action_scale']+self.default
-            d.ctrl[:12] = (self.target-d.qpos[self.leg_q])*self.kp-d.qvel[self.leg_v]*self.kd
+            command = [self.command_speed, 0., 0.] if balance_command is None else balance_command
+            d.ctrl[:12] = self.walking_torques(command)
         else:
             torque = np.asarray(leg_torque, dtype=float)
             if torque.shape != (12,) or not np.isfinite(torque).all():

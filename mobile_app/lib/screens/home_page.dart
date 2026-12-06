@@ -797,35 +797,41 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Tabletop can pickup',
-                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
+            Text(model.status?.conveyor == true ? 'Conveyor pickup' : 'Tabletop can pickup',
+                style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16)),
             const SizedBox(height: 10),
-            const Text('All four cans are on the table. Choose the type to find and pick up. '
-                'Place lowers the can onto the table before opening the grip. Reset restores all cans.',
-                style: TextStyle(color: _muted, fontSize: 12, height: 1.5)),
-            const SizedBox(height: 16),
-            InputDecorator(
-              decoration: const InputDecoration(labelText: 'Can to pick up', border: OutlineInputBorder()),
-              child: DropdownButtonHideUnderline(
-                child: DropdownButton<String>(
-                  key: const Key('can-selector'),
-                  isExpanded: true,
-                  value: model.status?.selectedCan,
-                  hint: const Text('Choose a can'),
-                  items: [
-                    for (final option in model.status?.canTypes ?? [])
-                      DropdownMenuItem<String>(value: option.id, child: Text(option.label)),
-                  ],
-                  onChanged: model.canSelectCan ? (value) {
-                    if (value != null) unawaited(model.selectCan(value));
-                  } : null,
+            if (model.status?.conveyor == true)
+              const Text('Wait for the belt to stop, then tap Detect & pick up. '
+                  'The robot carries the can to the second table and places it automatically.',
+                  style: TextStyle(color: _muted, fontSize: 12, height: 1.5))
+            else ...[
+              const Text('All four cans are on the table. Choose the type to find and pick up. '
+                  'Place lowers the can onto the table before opening the grip. Reset restores all cans.',
+                  style: TextStyle(color: _muted, fontSize: 12, height: 1.5)),
+              const SizedBox(height: 16),
+              InputDecorator(
+                decoration: const InputDecoration(labelText: 'Can to pick up', border: OutlineInputBorder()),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    key: const Key('can-selector'),
+                    isExpanded: true,
+                    value: model.status?.selectedCan,
+                    hint: const Text('Choose a can'),
+                    items: [
+                      for (final option in model.status?.canTypes ?? [])
+                        DropdownMenuItem<String>(value: option.id, child: Text(option.label)),
+                    ],
+                    onChanged: model.canSelectCan ? (value) {
+                      if (value != null) unawaited(model.selectCan(value));
+                    } : null,
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 8),
-            const Text('Changing the target leaves all cans in place. '
-                'Place the held can before choosing another target.',
-                style: TextStyle(color: _muted, fontSize: 12, height: 1.5)),
+              const SizedBox(height: 8),
+              const Text('Changing the target leaves all cans in place. '
+                  'Place the held can before choosing another target.',
+                  style: TextStyle(color: _muted, fontSize: 12, height: 1.5)),
+            ],
             const SizedBox(height: 16),
             Text(model.statusFresh ? model.status!.status.replaceAll('_', ' ') : 'Status unavailable',
                 key: const Key('pickup-status'),
@@ -871,6 +877,18 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ],
             const SizedBox(height: 18),
             Wrap(spacing: 10, runSpacing: 10, children: [
+              if (model.status?.conveyor == true) ...[
+                OutlinedButton(
+                  onPressed: model.canPickupAction('START_SEQUENCE')
+                      ? () => unawaited(model.sendAction('START_SEQUENCE')) : null,
+                  child: const Text('Start conveyor'),
+                ),
+                OutlinedButton(
+                  onPressed: model.canPickupAction('NEXT_CAN')
+                      ? () => unawaited(model.sendAction('NEXT_CAN')) : null,
+                  child: const Text('Feed next can'),
+                ),
+              ],
               OutlinedButton.icon(
                 key: const Key('scan-button'),
                 onPressed: model.canPickupAction('SCAN')
@@ -885,13 +903,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 icon: const Icon(Icons.front_hand_outlined),
                 label: const Text('Detect & pick up'),
               ),
-              FilledButton.icon(
-                key: const Key('place-button'),
-                onPressed: model.canPickupAction('PLACE')
-                    ? () => unawaited(model.sendAction('PLACE')) : null,
-                icon: const Icon(Icons.table_restaurant_outlined),
-                label: const Text('Place can'),
-              ),
+              if (model.status?.conveyor != true)
+                FilledButton.icon(
+                  key: const Key('place-button'),
+                  onPressed: model.canPickupAction('PLACE')
+                      ? () => unawaited(model.sendAction('PLACE')) : null,
+                  icon: const Icon(Icons.table_restaurant_outlined),
+                  label: const Text('Place can'),
+                ),
               OutlinedButton(
                 key: const Key('resume-button'),
                 onPressed: model.canPickupAction('RESUME')

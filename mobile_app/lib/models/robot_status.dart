@@ -21,6 +21,7 @@ class RobotStatus {
     this.controller = 'NONE',
     this.message,
     this.scene = 'motion',
+    this.conveyor = false,
     this.availableActions,
     this.holding = false,
     this.progress,
@@ -37,6 +38,7 @@ class RobotStatus {
   final String controller;
   final String? message;
   final String scene;
+  final bool conveyor;
   final List<String>? availableActions;
   final bool holding;
   final double? progress;
@@ -111,6 +113,7 @@ class RobotStatus {
       controller: json['controller'] as String? ?? 'NONE',
       message: json['message'] is String ? json['message'] as String : null,
       scene: json['scene'] as String? ?? 'motion',
+      conveyor: json['conveyor'] == true,
       vision: json['vision'] is Map<String, dynamic>
           ? Map<String, dynamic>.unmodifiable(json['vision'] as Map<String, dynamic>) : const {},
       availableActions: actions == null ? null : List<String>.unmodifiable(actions as List),

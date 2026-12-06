@@ -19,6 +19,7 @@ class EmptyArmPlanner:
             (self.model.body(b).name or '').startswith(tuple(demo.arm_side+'_'+s for s in ('shoulder','elbow','wrist','hand')))}
         self.arm_geoms={g for g in range(self.model.ngeom) if self.model.geom_bodyid[g] in self.arm_bodies and self.model.geom_contype[g]}
         for g in self.arm_geoms:self.model.geom_margin[g]=.008
+        self.table_geoms = {self.model.geom(name).id for name in {'table', demo.support_geom_name}}
         self.allow={}
         self._contacts(demo.data.qpos[self.qa])
         for con in self.data.contact:
@@ -38,7 +39,7 @@ class EmptyArmPlanner:
     def threshold(self,pair):
         names=[self.model.body(self.model.geom_bodyid[g]).name or 'world' for g in pair]
         if any(name.endswith('cola_can') for name in names):return .006
-        if self.model.geom('table').id in pair:return .002
+        if self.table_geoms.intersection(pair):return .002
         return -.001
 
     def valid(self,q):

@@ -40,7 +40,7 @@ class DashboardController extends ChangeNotifier {
   bool get busy => pendingAction != null || stopping;
   bool get remoteBusy =>
       statusFresh &&
-      const {'STARTING', 'MOVING', 'WALKING', 'STANDING', 'STOPPING', 'GRABBING', 'PLACING', 'SCANNING'}.contains(status?.status);
+      const {'STARTING', 'MOVING', 'WALKING', 'STANDING', 'STOPPING', 'GRABBING', 'PLACING', 'SCANNING', 'CARRYING', 'FEEDING'}.contains(status?.status);
   bool get isPickupScene => status?.scene == 'pickup';
   bool canPickupAction(String action) => connected && !busy && isPickupScene &&
       (status?.availableActions?.contains(action) ?? false);

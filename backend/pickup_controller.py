@@ -9,20 +9,26 @@ import time
 import mujoco
 import numpy as np
 
+from backend.carry_walk import CarryWalk
 from backend.standing import StandingController
 from scripts.grab_can import CanPickup
 from backend.can_catalog import CAN_TYPES
 
 
 class PickupController:
+    BELT_INFEED_Y = .12
+    BELT_SPEED = .10
+
     def __init__(self, *, auto_start=True, viewer=None):
         self._lock = threading.RLock()
         self._quit = threading.Event()
         self._thread = None
         self._viewer = None
         self.viewer_enabled = (os.getenv('MOTIONCORE_VIEWER', '0') == '1') if viewer is None else viewer
-        self.demo = CanPickup(can_type='tuna', multi_cans=False)
         sort_mode = os.getenv('MOTIONCORE_SORT', '').strip()
+        self._conveyor = os.getenv('MOTIONCORE_CONVEYOR', '0') == '1'
+        if self._conveyor:
+            sort_mode = '2'
         pools = {
             '': (),
             '2': ('cola', 'pepsi'),
@@ -32,7 +38,12 @@ class PickupController:
         if sort_mode not in pools:
             raise ValueError('MOTIONCORE_SORT must be empty, 2, 3, or 4')
         self._sort_pool = pools[sort_mode]
-        self.demo = CanPickup(can_type='cola', multi_cans=(sort_mode == ''))
+        self.demo = CanPickup(can_type='cola', multi_cans=(sort_mode == ''), conveyor=self._conveyor)
+        self._carry_walk = None
+        if self._conveyor:
+            from backend.rl_policy import G1Policy
+            self._carry_policy = G1Policy(model=self.demo.model, data=self.demo.data)
+            self.demo.SORT_HALF_WIDTH = .05
         self._sequence = []
         self._sequence_index = 0
         self._sequence_placed = False
@@ -40,7 +51,8 @@ class PickupController:
         self._initial_ctrl = self.demo.ctrl.copy()
         self._initial_hand = self.demo.initial_hand.copy()
         self.status = 'READY'
-        self.message = 'Ready. Pick up the can, then Place can to return it.'
+        self.message = ('Start the sequence to feed a can onto the belt.' if self._conveyor
+                        else 'Ready. Pick up the can, then Place can to return it.')
         self.error = None
         self._mode = None
         self._paused = None
@@ -67,6 +79,33 @@ class PickupController:
         start = int(joint.qposadr[0])
         self._initial_qpos[start:start + 3] = self.demo.CAN_CENTER
         self._reset()
+        if self._conveyor:
+            self._belt_joint = joint
+            self._position_belt_can(self.BELT_INFEED_Y)
+            self._mode = 'FEED'
+            self.status = 'FEEDING'
+
+    def _position_belt_can(self, y):
+        demo = self.demo
+        start = int(self._belt_joint.qposadr[0])
+        velocity = int(self._belt_joint.dofadr[0])
+        demo.data.qpos[start:start + 3] = demo.CAN_CENTER
+        demo.data.qpos[start + 1] = y
+        demo.data.qpos[start + 3:start + 7] = [1, 0, 0, 0]
+        demo.data.qvel[velocity:velocity + 6] = 0
+        mujoco.mj_forward(demo.model, demo.data)
+
+    def _advance_belt(self, dt):
+        self.demo.hold_pose()
+        self._clock += dt
+        stop_y = self.demo.CAN_CENTER[1]
+        travel = self.BELT_INFEED_Y - stop_y
+        if self._clock <= travel / self.BELT_SPEED + dt:
+            self._position_belt_can(max(stop_y, self.BELT_INFEED_Y - self._clock * self.BELT_SPEED))
+        if self._clock >= travel / self.BELT_SPEED + .25:
+            self._mode = None
+            self.status = 'READY'
+            self.message = 'Belt stopped. Scan or grab the can at the pickup point.'
 
     def _reset(self):
         self._sequence_placed = False
@@ -86,6 +125,8 @@ class PickupController:
         self.demo.success = False
         self.demo.max_height = self.demo.CAN_CENTER[2]
         self.demo.state = 'SETTLE'
+        self.demo.support_geom_name = 'table'
+        self._carry_walk = None
         self.demo.set_vision_target(self.demo.can_type,self.demo.CAN_CENTER)
         self.demo.initial_hand = d.xpos[self.demo.hand].copy()
         self._mode = self._paused = None
@@ -102,6 +143,8 @@ class PickupController:
             return []
         if self.status in {'ERROR', 'FALLEN'}:
             return ['STOP', 'RESET']
+        if self.status == 'STOPPING':
+            return []
         if self._mode is not None:
             return ['STOP']
         if self._paused is not None:
@@ -111,11 +154,13 @@ class PickupController:
         if self._sequence and self._sequence_placed:
             more = self._sequence_index + 1 < len(self._sequence)
             return ['STOP', 'RESET', 'NEXT_CAN' if more else 'START_SEQUENCE']
+        if self._conveyor and not self._sequence:
+            return ['START_SEQUENCE', 'STOP', 'RESET']
         extra = [] if self._sequence or self._used else ['START_SEQUENCE']
         return extra + ['STOP', 'STAND', 'RESET'] + ([] if self._used else ['SCAN', 'GRAB'])
 
     def _can_select(self):
-        return bool(not self._sequence and not self.error and self.status in {'READY','STOPPED'}
+        return bool(not self._conveyor and not self._sequence and not self.error and self.status in {'READY','STOPPED'}
                     and self._mode is None and self._paused is None and not self._holding)
 
     def select_can(self, can_type):
@@ -147,11 +192,20 @@ class PickupController:
                     else:
                         self._sequence_index += 1
                     self._present_sequence_can(self._sequence[self._sequence_index])
-                self.message = f'Can {self._sequence_index + 1} of {len(self._sequence)} ready.'
+                stage = 'moving on the belt' if self._conveyor else 'ready'
+                self.message = f'Can {self._sequence_index + 1} of {len(self._sequence)} {stage}.'
             elif action == 'RESET':
                 with self._view_lock():
+                    if self._conveyor:
+                        self._sequence = []
+                        self._sequence_index = 0
                     self._reset()
             elif action == 'STOP':
+                if self._mode == 'CARRY':
+                    self._carry_walk.request_stop()
+                    self.status = 'STOPPING'
+                    self.message = 'Finishing the current steps to stop with both feet down.'
+                    return {'success': True, 'status': self.status, 'message': self.message}
                 if self._holding:
                     self.demo.model.opt.noslip_iterations = 2
                 self._paused = (None if self._mode in {'SCAN','DETECT_GRAB'} else self._mode) or self._paused
@@ -162,11 +216,13 @@ class PickupController:
                 if self.status not in {'ERROR', 'FALLEN'}:
                     self.status = 'STOPPED'
                     self.message = 'Motion paused. The hand keeps its current grip; physics and balance remain active.'
+            elif action == 'RESUME' and self._paused == 'CARRY':
+                self._start_carry()
             elif action == 'RESUME':
                 self.demo.model.opt.noslip_iterations = (2 if self._paused=='PLACE' and
                     self.demo.place_phase in {'ALIGN','LOWER','VERIFY_SUPPORT'} else 0)
                 self._mode, self._paused = self._paused, None
-                self.status = 'GRABBING' if self._mode == 'GRAB' else 'PLACING'
+                self.status = {'GRAB': 'GRABBING', 'PLACE': 'PLACING', 'FEED': 'FEEDING'}[self._mode]
                 self.message = 'Continuing the paused can motion.'
             elif action in {'GRAB','SCAN'}:
                 self.demo.model.opt.noslip_iterations = 0
@@ -182,15 +238,55 @@ class PickupController:
                     kind = self.vision.get('detectedCan')
                     if self.vision.get('status') != 'DETECTED' or kind not in self._sort_pool:
                         return {'success': False, 'message': 'No verified camera destination.'}
-                self.demo.begin_place(kind)
-                self._clock = 18.
-                self._mode = 'PLACE'
-                self.status = 'PLACING'
-                self.message = 'Lowering the can onto the table before releasing the grip.'
+                self._begin_placement(kind)
             elif action == 'STAND':
                 self.status = 'READY'
                 self.message = 'Standing with both feet supported.'
             return {'success': True, 'status': self.status, 'message': self.message}
+
+    def _begin_placement(self, kind):
+        support = 'delivery_table' if self._conveyor else 'table'
+        self.demo.begin_place(kind, support_geom=support)
+        self._clock = 18.
+        self._mode = 'PLACE'
+        self.status = 'PLACING'
+        self.message = 'Lowering the can onto the table before releasing the grip.'
+
+    def _start_carry(self):
+        demo = self.demo
+        if self._paused != 'CARRY':
+            self._carry_grip_lost = False
+            self._carry_origin = demo.data.qpos[:2].copy()
+            self._carry_wrist = demo.wrist_target.copy()
+            self._carry_destination = self._carry_origin + [0., demo.DELIVERY_OFFSET]
+        self._carry_walk = CarryWalk(demo, self._carry_policy, self._carry_destination)
+        self._carry_tick = 0
+        self._mode, self._paused = 'CARRY', None
+        self._lost_time = 0.
+        demo.state = 'CARRY_WALK'
+        self.status = 'CARRYING'
+        self.message = 'Walking with the can to the receiving table.'
+
+    def _advance_carry(self):
+        demo = self.demo
+        torque = self._carry_walk.torque(self._telemetry)
+        if torque is None:
+            demo.standing = self._carry_walk.standing
+            if self._carry_grip_lost or not self._holding:
+                demo.failure = 'Grip lost during transport. Release cancelled.'
+            elif self._carry_walk.stop_requested:
+                self._mode, self._paused = None, 'CARRY'
+                self.status = 'STOPPED'
+                self.message = 'Walking paused with both feet down. Resume to continue carrying.'
+            else:
+                self._begin_placement(self.vision['detectedCan'])
+            return
+        if self._carry_tick % 5 == 0:
+            demo.wrist_target = self._carry_wrist.copy()
+            demo.wrist_target[:2] += demo.data.qpos[:2] - self._carry_origin
+            demo.ctrl[demo.arm_a] = demo.ik(demo.wrist_target)
+        demo.advance_controls(leg_torque=torque)
+        self._carry_tick += 1
 
     def _scan(self):
         """Called on the simulation thread, which owns the OpenGL context."""
@@ -291,7 +387,15 @@ class PickupController:
             dt = self.demo.model.opt.timestep
             if self._mode in {'SCAN','DETECT_GRAB'}:
                 self._scan()
-            if self._mode is not None:
+            if self._mode == 'FEED':
+                self._advance_belt(dt)
+            elif self._mode == 'CARRY':
+                self._advance_carry()
+            elif self._paused == 'FEED':
+                self.demo.hold_pose()
+                y = max(self.demo.CAN_CENTER[1], self.BELT_INFEED_Y - self._clock * self.BELT_SPEED)
+                self._position_belt_can(y)
+            elif self._mode is not None:
                 if self._mode=='PLACE':
                     self.demo.place_step()
                 else:
@@ -305,8 +409,11 @@ class PickupController:
                         # once a real opposing-contact grasp has been verified.
                         # Keep the motion/standing solver unchanged before this.
                         self.demo.model.opt.noslip_iterations = 2
-                        self.status = 'HOLDING'
-                        self.message = 'Can held. Choose Place can to return it to the table.'
+                        if self._conveyor:
+                            self._start_carry()
+                        else:
+                            self.status = 'HOLDING'
+                            self.message = 'Can held. Choose Place can to return it to the table.'
                     else:
                         self.status = 'ERROR'
                         self.message = 'Pickup was not verified. Reset the scene before retrying.'
@@ -315,7 +422,12 @@ class PickupController:
                     self.status = 'READY'
                     self._used = False
                     self._sequence_placed = True
-                    self.message = 'Can placed. Choose any target for the next pickup.'
+                    if self._conveyor:
+                        last = self._sequence_index + 1 == len(self._sequence)
+                        self.message = ('Sequence complete. Start the conveyor to run again.' if last
+                                        else 'Can sorted. Feed the next can.')
+                    else:
+                        self.message = 'Can placed. Choose any target for the next pickup.'
             else:
                 self.demo.hold_pose()
             self._capture()
@@ -323,11 +435,18 @@ class PickupController:
                 self._mode = self._paused = None
                 self.status = 'FALLEN' if self._telemetry['fallen'] else 'ERROR'
                 self.message = self.demo.failure or 'Fall detected. Reset the scene.'
-            elif self.status == 'HOLDING':
+            elif self.status == 'HOLDING' or 'CARRY' in (self._mode, self._paused):
                 self._lost_time = 0. if self._holding else self._lost_time+dt
                 if self._lost_time > .5:
-                    self.status = 'ERROR'
-                    self.message = 'The can is no longer held. Reset the scene.'
+                    if self._mode == 'CARRY':
+                        self._carry_grip_lost = True
+                        self._carry_walk.request_stop()
+                        self.status = 'STOPPING'
+                        self.message = 'Grip lost. Stopping at the next stable stance.'
+                    else:
+                        self._paused = None
+                        self.status = 'ERROR'
+                        self.message = 'The can is no longer held. Reset the scene.'
 
     def get_status(self):
         with self._lock:
@@ -335,7 +454,7 @@ class PickupController:
                         motion=self.demo.state if self._mode else self.status,
                         speed=0., connected=not bool(self.error), controller='CAN_PICKUP',
                         message=self.error or self.message, scene='pickup',
-                        availableActions=self._actions(), holding=self._holding,
+                        conveyor=self._conveyor, availableActions=self._actions(), holding=self._holding,
                         simulationAvailable=not bool(self.error), rlReady=False,
                         phase=self.demo.state,
                         vision=dict(self.vision),
@@ -346,12 +465,29 @@ class PickupController:
                         selectedCan=self.demo.can_type,
                         canTypes=[spec.public() for spec in CAN_TYPES.values()],
                         canSelectionAllowed=self._can_select(),
-                        progress=(min(1., self._clock/18.) if self._mode == 'GRAB' else
+                        progress=(min(1., abs(self.demo.data.qpos[1] - self._carry_origin[1]) /
+                                      abs(self.demo.DELIVERY_OFFSET)) if self._mode == 'CARRY' else
+                                  min(1., self._clock/18.) if self._mode == 'GRAB' else
                                   self.demo.placement_progress if self._mode == 'PLACE' else None))
 
     def get_telemetry(self):
         with self._lock:
             return {**self._telemetry, 'available':not bool(self.error)}
+
+    def _draw_belt(self, viewer):
+        scene = viewer.user_scn
+        x, stop_y = self.demo.CAN_CENTER[:2]
+        half_length = (self.BELT_INFEED_Y - stop_y) / 2 + .045
+        center_y = (self.BELT_INFEED_Y + stop_y) / 2
+        for size, pos, color in (
+            ([.057, half_length, .001], [x, center_y, self.demo.TABLE_TOP], [.12, .14, .17, 1.]),
+            ([.057, .002, .001], [x, stop_y, self.demo.TABLE_TOP + .002], [.95, .75, .12, 1.]),
+        ):
+            mujoco.mjv_initGeom(
+                scene.geoms[scene.ngeom], mujoco.mjtGeom.mjGEOM_BOX,
+                np.array(size), np.array(pos), np.eye(3).ravel(), np.array(color, dtype=np.float32),
+            )
+            scene.ngeom += 1
 
     def _draw_sort_zones(self, viewer):
         scene = viewer.user_scn
@@ -379,11 +515,13 @@ class PickupController:
                 import mujoco.viewer
                 viewer = mujoco.viewer.launch_passive(self.demo.model,self.demo.data)
                 self._viewer = viewer
-                viewer.cam.lookat[:] = [.25,0,.85]
-                viewer.cam.distance = 2.1
+                viewer.cam.lookat[:] = [.25, -.36 if self._conveyor else 0., .85]
+                viewer.cam.distance = 2.45 if self._conveyor else 2.1
                 viewer.cam.azimuth = 145
                 viewer.cam.elevation = -12
                 with viewer.lock():
+                    if self._conveyor:
+                        self._draw_belt(viewer)
                     self._draw_sort_zones(viewer)
             next_tick = next_sync = time.perf_counter()
             while not self._quit.is_set():

@@ -32,7 +32,9 @@ class CanPickup:
     CAN_POSITIONS = {'cola':(.40,-.23), 'tuna':(.40,-.07),
                      '100plus':(.35,.10), 'pepsi':(.40,.23)}
 
-    def __init__(self, can_type='cola', *, multi_cans=False):
+    DELIVERY_OFFSET = -.72
+
+    def __init__(self, can_type='cola', *, multi_cans=False, conveyor=False):
         self.multi_cans = multi_cans
         if can_type not in CAN_TYPES:
             raise ValueError('Unknown can type: '+str(can_type))
@@ -81,11 +83,11 @@ class CanPickup:
                       xyaxes=' '.join(map(str, np.r_[right,up])), fovy='75' if multi_cans else '60')
         world = root.find('worldbody')
         ET.SubElement(world, 'geom', name='floor', type='plane', size='0 0 .1', rgba='.18 .23 .28 1')
-        ET.SubElement(world, 'geom', name='table', type='box', pos=f'.58 0 {self.TABLE_TOP-.025}', size='.28 .34 .025',
-                      rgba='.45 .28 .12 1', friction='1 .01 .001')
-        for x in [.34,.82]:
-            for y in [-.29,.29]:
-                ET.SubElement(world, 'geom', type='box', pos=f'{x} {y} {(self.TABLE_TOP-.05)/2}', size=f'.025 .025 {(self.TABLE_TOP-.05)/2}', rgba='.25 .25 .25 1')
+        self._add_table(world, 'table', 0.)
+        if conveyor:
+            self._add_table(world, 'delivery_table', self.DELIVERY_OFFSET, half_width=.29)
+            self.SORT_XY = {kind: (x, y+self.DELIVERY_OFFSET) for kind, (x, y) in self.SORT_XY.items()}
+        self.support_geom_name = 'table'
         can = ET.SubElement(world, 'body', name='cola_can', pos=' '.join(map(str,self.CAN_CENTER)))
         ET.SubElement(can, 'freejoint', name='can_free')
         ET.SubElement(can, 'geom', name='can', type='cylinder', size=f'{self.spec.radius} {self.spec.half_height}', mass=str(self.spec.mass),
@@ -149,6 +151,16 @@ class CanPickup:
             self.select_target(can_type)
         else:
             self.configure_can(can_type)
+
+    def _add_table(self, world, name, y, *, half_width=.34):
+        ET.SubElement(world, 'geom', name=name, type='box',
+                      pos=f'.58 {y} {self.TABLE_TOP-.025}', size=f'.28 {half_width} .025',
+                      rgba='.45 .28 .12 1', friction='1 .01 .001')
+        leg_height = (self.TABLE_TOP-.05)/2
+        for x in (.34, .82):
+            for leg_y in (y-half_width+.05, y+half_width-.05):
+                ET.SubElement(world, 'geom', type='box', pos=f'{x} {leg_y} {leg_height}',
+                              size=f'.025 .025 {leg_height}', rgba='.25 .25 .25 1')
 
     def can_name(self, name):
         return self.can_type+'_'+name if self.multi_cans and self.can_type != 'cola' else name
@@ -300,7 +312,7 @@ class CanPickup:
                 groups[group] += abs(float(force[0]))
                 sign = 1 if contact.geom2 == self.can_geom else -1
                 normals[group] += sign*contact.frame[:3]*abs(force[0])
-            elif other == self.model.geom('table').id:groups['table']+=abs(force[0])
+            elif other == self.model.geom(self.support_geom_name).id:groups['table']+=abs(force[0])
         lengths = np.linalg.norm(normals['thumb'])*np.linalg.norm(normals['fingers'])
         groups['opposing'] = bool(lengths > 1e-6 and np.dot(normals['thumb'],normals['fingers'])/lengths < -.3)
         return groups
@@ -376,7 +388,8 @@ class CanPickup:
     }
     SORT_HALF_WIDTH = .048
 
-    def begin_place(self, sort_kind=None):
+    def begin_place(self, sort_kind=None, *, support_geom='table'):
+        self.support_geom_name = support_geom
         self.sort_kind = sort_kind
         goal_xy = self.pick_position[:2] if sort_kind is None else self.SORT_XY[sort_kind]
         self.place_phase = 'ALIGN'
@@ -417,6 +430,9 @@ class CanPickup:
         self.place_align=can_goal-desired_r@local_center
         self.place_lower = self.place_align.copy()
         self.place_release = None
+        self.delivery_contact_height = None
+        self.delivery_support_force = 0.
+        self.delivery_vertical_speed = 0.
         self.model.opt.noslip_iterations = 2
 
     def _place_transition(self, phase):
@@ -428,18 +444,35 @@ class CanPickup:
             canPosition=self.data.xpos[self.can_body].copy().tolist()))
         self.place_motion_start=self.data.xpos[self.hand].copy()
         if phase=='OPEN_AT_TABLE':self.hand_rotation=self.data.xmat[self.hand].reshape(3,3).copy()
+        if phase == 'VERIFY_PLACED' and self.support_geom_name == 'delivery_table':
+            self.placed_pose = self.data.xpos[self.can_body].copy()
+            self.placed_rotation = self.data.xmat[self.can_body].copy()
         self.place_phase = phase
         self.place_elapsed = self.place_supported = 0.
+
+    def _delivery_support_height(self, force, dt):
+        desired_force = 1.4 * self.grasp_spec.mass * 9.81
+        rate = np.clip(.005 * (force - desired_force), -.012, .012)
+        self.delivery_contact_height += rate * dt
+        return self.delivery_contact_height
 
     def place_step(self):
         """Contact-gated placement; no release while the can is airborne."""
         dt = self.model.opt.timestep
         phase,t = self.place_phase,self.place_elapsed
         contact = self.hand_contacts()
-        supported = contact['table'] > self.grasp_spec.mass*9.81*.6
+        on_delivery_table = self.support_geom_name == 'delivery_table'
+        table_force = contact['table']
+        if on_delivery_table:
+            self.delivery_support_force += min(1., dt/.04) * (table_force - self.delivery_support_force)
+            table_force = self.delivery_support_force
+        supported = table_force > self.grasp_spec.mass*9.81*.6
         gap = self.can_table_gap()
         can_joint = self.model.body_jntadr[self.can_body]
         vertical_speed = abs(float(self.data.qvel[self.model.jnt_dofadr[can_joint]+2]))
+        if on_delivery_table:
+            self.delivery_vertical_speed += min(1., dt/.06) * (vertical_speed - self.delivery_vertical_speed)
+            vertical_speed = self.delivery_vertical_speed
         ready = supported and gap<.003 and self.data.xmat[self.can_body,8]>.98 and vertical_speed<.025
         if phase not in {'ALIGN','LOWER','VERIFY_SUPPORT'}:
             self.place_airborne=self.place_airborne+dt if gap>.004 else 0.
@@ -468,31 +501,41 @@ class CanPickup:
         elif phase=='LOWER':
             target = self.place_align.copy()
 
-            if self.sort_kind == 'tuna':
-                # Correct horizontal drift while the can is above the table.
-                if gap > 0.003 and contact['table'] < 0.1:
-                    goal_x = self.SORT_XY['tuna'][0]
-                    can_x = float(self.data.xpos[self.can_body, 0])
-                    error_x = goal_x - can_x
-                    correction_rate = np.clip(3.0 * error_x, -0.025, 0.025)
-                    self.lower_x_correction = float(np.clip(
-                        self.lower_x_correction + correction_rate * dt,
-                        -0.025, 0.025,
-                    ))
-                target[0] += self.lower_x_correction
+            if on_delivery_table:
+                center = self.data.xpos[self.can_body, :2]
+                goal = self.SORT_XY[self.sort_kind]
+                target[:2] += np.clip(.65 * (goal - center), -.018, .018)
+                target[2] -= min(.18, .035*t)
+                if self.delivery_contact_height is None and table_force > .4 and gap < .005:
+                    self.delivery_contact_height = target[2]
+                if self.delivery_contact_height is not None:
+                    target[2] = self._delivery_support_height(table_force, dt)
+            else:
+                if self.sort_kind == 'tuna':
+                    # Correct horizontal drift while the can is above the table.
+                    if gap > 0.003 and contact['table'] < 0.1:
+                        goal_x = self.SORT_XY['tuna'][0]
+                        can_x = float(self.data.xpos[self.can_body, 0])
+                        error_x = goal_x - can_x
+                        correction_rate = np.clip(3.0 * error_x, -0.025, 0.025)
+                        self.lower_x_correction = float(np.clip(
+                            self.lower_x_correction + correction_rate * dt,
+                            -0.025, 0.025,
+                        ))
+                    target[0] += self.lower_x_correction
 
-            if self.sort_kind == 'pepsi':
-                if gap > 0.003 and contact['table'] < 0.1:
-                    goal_y = self.SORT_XY['pepsi'][1]
-                    can_y = float(self.data.xpos[self.can_body, 1])
-                    error_y = goal_y - can_y
-                    rate = np.clip(3.0 * error_y, -0.025, 0.025)
-                    self.pepsi_y_correction = float(np.clip(
-                        self.pepsi_y_correction + rate * dt, -0.030, 0.030
-                    ))
-                target[1] += self.pepsi_y_correction
+                if self.sort_kind == 'pepsi':
+                    if gap > 0.003 and contact['table'] < 0.1:
+                        goal_y = self.SORT_XY['pepsi'][1]
+                        can_y = float(self.data.xpos[self.can_body, 1])
+                        error_y = goal_y - can_y
+                        rate = np.clip(3.0 * error_y, -0.025, 0.025)
+                        self.pepsi_y_correction = float(np.clip(
+                            self.pepsi_y_correction + rate * dt, -0.030, 0.030
+                        ))
+                    target[1] += self.pepsi_y_correction
 
-            target[2] -= min(.18, .035*t)
+                target[2] -= min(.18, .035*t)
             self.place_lower=target.copy()
             self.place_supported = self.place_supported+dt if ready else 0.
             if self.place_supported>=.12:
@@ -509,6 +552,9 @@ class CanPickup:
                 )
         elif phase=='VERIFY_SUPPORT':
             target=self.place_release.copy()
+            if on_delivery_table:
+                target[2] = self._delivery_support_height(table_force, dt)
+                self.place_release[2] = target[2]
             self.place_supported=self.place_supported+dt if ready else 0.
             if self.place_supported>=.2:
                 if self.sort_kind is not None:
@@ -547,6 +593,8 @@ class CanPickup:
         elif phase=='OPEN_AT_TABLE':
             thumb=0.;fingers=self.place_partial*(1-smooth(t/1.2))
             target=self.place_motion_start.copy()
+            if on_delivery_table:
+                target[0] -= .025 * smooth((t-1.)/.7)
             clear=contact['fingers']<.1 and not contact['opposing']
             self.place_supported=self.place_supported+dt if clear and ready else 0.
             if t>=1.2 and self.place_supported>=.12:self._place_transition('PLAN_RETREAT')
@@ -610,10 +658,19 @@ class CanPickup:
                 offset = float(np.max(np.abs(center - self.SORT_XY[self.sort_kind])))
                 radius = float(self.model.geom_size[self.can_geom, 0])
                 fits = offset + radius <= self.SORT_HALF_WIDTH
-                adr = int(self.model.jnt_dofadr[can_joint])
-                velocity = self.data.qvel[adr:adr + 6]
-                resting = (np.linalg.norm(velocity[:3]) < .025
-                           and np.linalg.norm(velocity[3:]) < .15)
+                if on_delivery_table:
+                    pose = self.data.xpos[self.can_body]
+                    rotation = self.data.xmat[self.can_body]
+                    resting = (np.linalg.norm(pose - self.placed_pose) < .002
+                               and np.linalg.norm(rotation - self.placed_rotation) < .02)
+                    if not resting:
+                        self.placed_pose = pose.copy()
+                        self.placed_rotation = rotation.copy()
+                else:
+                    adr = int(self.model.jnt_dofadr[can_joint])
+                    velocity = self.data.qvel[adr:adr + 6]
+                    resting = (np.linalg.norm(velocity[:3]) < .025
+                               and np.linalg.norm(velocity[3:]) < .15)
                 released = max(contact['thumb'], contact['fingers']) < .1
                 verified = ready and fits and resting and released
                 detail = (f'{self.sort_kind} zone: offset={offset*1000:.1f} mm, '
@@ -665,11 +722,11 @@ class CanPickup:
             self.ctrl[self.arm_a] = self.ik(self.wrist_target,bounded=self.place_phase is not None)
         self.advance_controls()
 
-    def advance_controls(self):
+    def advance_controls(self, leg_torque=None):
         self.data.ctrl[12:] = self.ctrl[12:]
         upper = self.model.jnt_dofadr[self.model.actuator_trnid[12:,0]]
         self.data.ctrl[12:] += self.data.qfrc_bias[upper]/self.model.actuator_gainprm[12:,0]
-        self.data.ctrl[:12] = self.standing.torque()
+        self.data.ctrl[:12] = self.standing.torque() if leg_torque is None else leg_torque
         mujoco.mj_step(self.model,self.data)
         height = float(self.data.xpos[self.can_body,2]);self.max_height=max(self.max_height,height)
         w,x,y,z = self.data.qpos[3:7]

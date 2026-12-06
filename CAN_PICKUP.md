@@ -61,6 +61,21 @@ while moving, paused or holding. **Reset scene** explicitly restores the robot
 and all four cans; it retains the requested type. It is the only normal app
 operation that resets object poses. Reset after a failed grasp or lost balance.
 
+## Conveyor delivery
+
+From the project folder, start the two-table simulator in PowerShell. The conveyor
+gait is tested with MuJoCo 3.10.0:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-conveyor.txt
+.\.venv\Scripts\python.exe run_backend.py --viewer --conveyor
+```
+
+Tap **Start conveyor**, wait for the belt to stop, then tap **Detect & pick up**.
+The robot checks its grasp, walks sideways to the second table and releases the
+can once the table supports it. **Stop** and **Continue** pause and resume the
+carry. **Feed next can** resets the scene for another trial.
+
 ## Perception and physics
 
 A torso-mounted, downward-looking simulated RGB-D camera renders RGB and metric
